@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <WiFi.h>
+#include <esp_system.h>  // esp_random() for the portal session token
 #include <WebServer.h>
 #include <SPIFFS.h>
 #include <HardwareSerial.h>
@@ -1207,6 +1208,12 @@ void handleGetSignal() {
   // instead of caching it - otherwise a manual number saved after boot never
   // shows up until the next reboot.
   doc["sim_number"] = sim_phone_number.length() ? sim_phone_number : String(config.manual_phone_number);
+  // Which Wi-Fi network the gateway is actually on right now (empty in AP mode / offline).
+  bool wifiUp = WiFi.isConnected();
+  doc["wifi_connected"] = wifiUp;
+  doc["connected_ssid"] = wifiUp ? WiFi.SSID() : String("");
+  doc["local_ip"] = wifiUp ? WiFi.localIP().toString() : String("");
+  doc["wifi_rssi"] = wifiUp ? WiFi.RSSI() : 0;
   String response;
   serializeJson(doc, response);
   server.send(200, "application/json", response);
@@ -1457,11 +1464,70 @@ void handleGetGsmStatus() {
   server.send(200, "application/json", out);
 }
 
+// --- Portal login (session cookie, replaces the browser Basic-auth popup) ---
+// The page itself is public (it holds no data); every API route needs a session.
+// The password is still AP_PASSWORD. The session token is random, lives only in RAM
+// and is lost on reboot, so after a restart the user logs in again.
+static const char* SESSION_COOKIE = "gw_session";
+static String sessionToken = "";
+
+static String newSessionToken() {
+  String t;
+  for (int i = 0; i < 4; i++) {
+    char b[12];
+    snprintf(b, sizeof(b), "%08lx", (unsigned long)esp_random());
+    t += b;
+  }
+  return t;
+}
+
+static bool isLoggedIn() {
+  if (!sessionToken.length() || !server.hasHeader("Cookie")) return false;
+  String c = server.header("Cookie");
+  String key = String(SESSION_COOKIE) + "=";
+  int p = c.indexOf(key);
+  if (p < 0) return false;
+  String v = c.substring(p + key.length());
+  int e = v.indexOf(';');
+  if (e >= 0) v = v.substring(0, e);
+  v.trim();
+  return v == sessionToken;
+}
+
+void handleLogin() {
+  JsonDocument doc;
+  deserializeJson(doc, server.arg("plain"));
+  const char* pwd = doc["password"] | "";
+  if (strlen(pwd) == 0 || strcmp(pwd, AP_PASSWORD) != 0) {
+    addLog("Login", "Senha incorreta no portal");
+    server.send(401, "application/json", "{\"ok\":false,\"error\":\"Senha incorreta\"}");
+    return;
+  }
+  sessionToken = newSessionToken();  // a new login invalidates any older session
+  server.sendHeader("Set-Cookie", String(SESSION_COOKIE) + "=" + sessionToken + "; Path=/; HttpOnly; SameSite=Strict");
+  server.send(200, "application/json", "{\"ok\":true}");
+  addLog("Login", "Acesso ao portal");
+}
+
+void handleLogout() {
+  sessionToken = "";
+  server.sendHeader("Set-Cookie", String(SESSION_COOKIE) + "=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict");
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
+void handleGetSession() {
+  server.send(200, "application/json", isLoggedIn() ? "{\"logged_in\":true}" : "{\"logged_in\":false}");
+}
+
 void handleNotFound() {
-  // Everything except the page itself requires the portal password (Basic auth, user "admin").
-  // The password is the existing AP password, so no password is added or removed.
-  if (server.uri() != "/" && !server.authenticate("admin", AP_PASSWORD)) {
-    server.requestAuthentication(BASIC_AUTH, "SIM800L Gateway");
+  String uri = server.uri();
+  if (server.method() == HTTP_POST && uri == "/api/login") { handleLogin(); return; }
+  if (server.method() == HTTP_POST && uri == "/api/logout") { handleLogout(); return; }
+  if (server.method() == HTTP_GET && uri == "/api/session") { handleGetSession(); return; }
+
+  // Everything except the page itself requires a logged-in session.
+  if (uri != "/" && !isLoggedIn()) {
+    server.send(401, "application/json", "{\"error\":\"login_required\"}");
     return;
   }
   if (server.method() == HTTP_GET && server.uri() == "/api/outbox/status") {
@@ -1676,6 +1742,8 @@ void setupAPMode() {
   WiFi.softAP(AP_SSID, AP_PASSWORD);
   Serial.printf("[WiFi] AP Mode: SSID=%s, IP=%s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
 
+  static const char* hdrs[] = {"Cookie"};  // needed for the session-cookie login
+  server.collectHeaders(hdrs, 1);
   server.onNotFound(handleNotFound);
   server.begin();
   setupOTA();
@@ -1772,6 +1840,8 @@ void setupWiFiMode() {
 
     configTzTime("WET0WEST,M3.5.0/1,M10.5.0", "pool.ntp.org", "time.google.com");  // log timestamps
     autoConfigureAPN();
+    static const char* hdrs[] = {"Cookie"};  // needed for the session-cookie login
+    server.collectHeaders(hdrs, 1);
     server.onNotFound(handleNotFound);
     server.begin();
     setupOTA();
