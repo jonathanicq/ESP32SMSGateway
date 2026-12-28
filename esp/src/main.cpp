@@ -1025,6 +1025,20 @@ void reportMessageStatus(long messageId, const char* status, const char* error =
 
 // Poll the backend for SMS the user queued from the backoffice/Telegram and
 // send them out over the SIM800L, same flow the Android app's poll loop uses.
+// The backend shows this gateway's LAN address on the Devices page. Only the
+// phone app used to report it; the ESP32 reports it through /device/sync/check.
+const unsigned long LOCAL_IP_REPORT_INTERVAL_MS = 60000;
+unsigned long last_local_ip_report = 0;  // 0 = first report after the first minute of uptime
+
+void reportLocalIp() {
+  if (!WiFi.isConnected() || !config.api_key[0]) return;
+  JsonDocument doc;
+  doc["local_ip"] = WiFi.localIP().toString();
+  String payload, response;
+  serializeJson(doc, payload);
+  backendPost("/device/sync/check", payload, response);
+}
+
 void pollPendingMessages() {
   if (!WiFi.isConnected() || !config.api_key[0]) return;
 
@@ -1949,6 +1963,10 @@ void loop() {
     } else if (millis() - last_backend_poll > BACKEND_POLL_INTERVAL_MS) {
       pollPendingMessages();
       last_backend_poll = millis();
+    }
+    if (config.api_key[0] && millis() - last_local_ip_report > LOCAL_IP_REPORT_INTERVAL_MS) {
+      last_local_ip_report = millis();
+      reportLocalIp();
     }
   }
 
